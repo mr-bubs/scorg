@@ -1,140 +1,153 @@
 package com.ncorti.kotlin.template.app
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.database.ContentObserver
 import android.net.Uri
 import android.os.Handler
+import android.os.PowerManager
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import org.json.JSONObject
+import java.security.MessageDigest
 
+/** All scans run through one worker. MediaStore signals never cancel work in progress. */
 class MediaObserver(
     private val context: Context,
     handler: Handler,
-    private val onScreenshotDetected: (Uri) -> Unit
+    private val onUnavailable: () -> Unit,
+    private val onScreenshots: (List<ScreenshotTreeAccess.ScreenshotEntry>) -> Unit
 ) : ContentObserver(handler) {
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob() +
+        CoroutineExceptionHandler { _, error ->
+            DiagnosticLog.add(context, "Observer error: ${error.javaClass.simpleName}")
+        })
+    private val requests = Channel<Unit>(Channel.CONFLATED)
+    private val manual = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val prefs = context.getSharedPreferences("scorg_detection_v16", Context.MODE_PRIVATE)
+    private val offered = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private var priorCandidates = emptySet<String>()
+    private var tree: String? = null
+    private var baseline = 0L
 
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private var debounceJob: Job? = null
-    private var lastProcessedSafUri: String? =
-        ScreenshotTreeAccess.getLastProcessedUri(context)
+    init {
+        scope.launch {
+            for (ignored in requests) {
+                try {
+                    delay(150)
+                    scan(manual.getAndSet(false))
+                    delay(650)
+                    scan(false)
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    DiagnosticLog.add(context, "Observer scan failed: ${e.javaClass.simpleName}")
+                }
+            }
+        }
+        scope.launch {
+            while (isActive) {
+                delay(30_000)
+                requests.trySend(Unit)
+            }
+        }
+    }
 
     override fun onChange(selfChange: Boolean, uri: Uri?) {
-        super.onChange(selfChange, uri)
+        requests.trySend(Unit)
+    }
 
-        val suppressedFor = ScreenshotTreeAccess.observerSuppressionRemainingMs()
-
-        debounceJob?.cancel()
-        debounceJob = scope.launch {
-            if (suppressedFor > 0L) {
-                DiagnosticLog.add(
-                    context,
-                    "Observer event during SCORG move; deferring scan by " +
-                        suppressedFor + "ms"
-                )
-                delay(suppressedFor + 100L)
-            } else {
-                delay(150L)
-            }
-
-            findRecentSafScreenshot()
-        }
+    fun start(explicit: Boolean) {
+        // A user Start begins a new watching session. Sticky/boot restoration catches recent files.
+        if (explicit) prefs.edit().putLong("session_start", System.currentTimeMillis()).commit()
+        requests.trySend(Unit)
     }
 
     fun scanNow() {
-        scope.launch {
-            DiagnosticLog.add(context, "Manual screenshot-folder scan started")
-
-            if (!ScreenshotTreeAccess.hasTreeAccess(context)) {
-                DiagnosticLog.add(
-                    context,
-                    "Manual scan FAILED: Screenshots folder is not granted"
-                )
-                return@launch
-            }
-
-            val entry = ScreenshotTreeAccess.findNewestScreenshot(
-                context = context,
-                recentOnly = false
-            )
-
-            if (entry == null) {
-                DiagnosticLog.add(context, "Manual scan found no screenshot")
-                return@launch
-            }
-
-            processEntry(entry, "manual scan")
-        }
+        manual.set(true)
+        requests.trySend(Unit)
     }
 
-    private suspend fun findRecentSafScreenshot() {
-        if (!ScreenshotTreeAccess.hasTreeAccess(context)) {
-            DiagnosticLog.add(
-                context,
-                "Screenshot event detected but Screenshots folder access is missing"
-            )
+    fun reconcile() { requests.trySend(Unit) }
+
+    private fun interactive(): Boolean =
+        context.getSystemService(PowerManager::class.java).isInteractive &&
+            !context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
+
+    private fun scan(isManual: Boolean) {
+        if (!WatcherPreferences.isWatchingRequested(context)) return
+        val missing = WatcherRecovery.missingRequirement(context)
+        if (missing != null) {
+            DiagnosticLog.add(context, "Watcher requirement missing: $missing")
+            scope.launch(Dispatchers.Main) { onUnavailable() }
             return
         }
-
-        val waits = longArrayOf(0L, 250L, 450L, 700L, 1_000L)
-
-        for (index in waits.indices) {
-            val waitMs = waits[index]
-            if (waitMs > 0L) delay(waitMs)
-
-            val entry = ScreenshotTreeAccess.findNewestScreenshot(
-                context = context,
-                recentOnly = true
-            ) ?: continue
-
-            if (processEntry(entry, "automatic lookup")) {
-                return
+        if (!interactive()) return
+        val currentTree = ScreenshotTreeAccess.getTreeUri(context)?.toString() ?: return
+        if (tree != currentTree) {
+            tree = currentTree
+            offered.clear()
+            priorCandidates = emptySet()
+            val previousTree = prefs.getString("tree", null)
+            val now = System.currentTimeMillis()
+            baseline = if (previousTree == currentTree) prefs.getLong("baseline", now)
+                else prefs.getLong("session_start", now)
+            if (previousTree != currentTree) {
+                prefs.edit().putString("tree", currentTree).putLong("baseline", baseline)
+                    .remove("terminal").commit()
             }
         }
-
-        DiagnosticLog.add(
-            context,
-            "Screenshot signal received but no new root screenshot was found"
-        )
-    }
-
-    private fun processEntry(
-        entry: ScreenshotTreeAccess.ScreenshotEntry,
-        source: String
-    ): Boolean {
-        val key = entry.uri.toString()
-
-        if (key == lastProcessedSafUri) {
-            DiagnosticLog.add(
-                context,
-                "Ignoring already-processed screenshot uri=" + entry.uri
-            )
-            return true
+        val entries = ScreenshotTreeAccess.scanImages(context) ?: return
+        DiagnosticLog.add(context, "Scan successful; image count=${entries.size}")
+        val now = System.currentTimeMillis()
+        val cutoff = maxOf(baseline, prefs.getLong("session_start", 0L), now - 120_000L)
+        val seen = readTerminal()
+        val candidates = if (isManual) entries.takeLast(1) else entries.filter {
+            it.lastModified >= cutoff && it.lastModified <= now + 5_000L &&
+                !seen.has(key(it)) && !offered.contains(key(it)) &&
+                it.uri.toString() != ScreenshotTreeAccess.getLastProcessedUri(context)
         }
-
-        lastProcessedSafUri = key
-        ScreenshotTreeAccess.markProcessed(context, entry.uri)
-
-        DiagnosticLog.add(
-            context,
-            "Screenshot ready name=" + entry.name +
-                " source=" + source
-        )
-
-        dispatchScreenshot(entry.uri)
-        return true
-    }
-
-    private fun dispatchScreenshot(uri: Uri) {
-        scope.launch(Dispatchers.Main) {
-            DiagnosticLog.add(
-                context,
-                "Showing sort popup for uri=" + uri
-            )
-            onScreenshotDetected(uri)
+        val stable = priorCandidates
+        priorCandidates = candidates.map(::key).toSet()
+        val ready = candidates.filter { entry ->
+            if (!isManual && key(entry) !in stable) return@filter false
+            runCatching {
+                // Ensure bytes really exist; unknown sizes are tolerated only if readable.
+                context.contentResolver.openInputStream(entry.uri)?.use { it.read() >= 0 } == true
+            }.getOrDefault(false)
+        }.take(32)
+        val added = ready.filter { offered.add(key(it)) }
+        if (added.isNotEmpty()) {
+            DiagnosticLog.add(context, "Scan enqueued ${added.size} screenshot(s)")
+            scope.launch(Dispatchers.Main) { onScreenshots(added) }
         }
     }
 
-    fun destroy() {
-        DiagnosticLog.add(context, "MediaObserver.destroy")
-        scope.cancel()
+    @Synchronized
+    private fun readTerminal(): JSONObject =
+        runCatching { JSONObject(prefs.getString("terminal", "{}").orEmpty()) }
+            .getOrElse { JSONObject() }
+
+    @Synchronized
+    fun terminal(entry: ScreenshotTreeAccess.ScreenshotEntry) {
+        val seen = readTerminal()
+        val now = System.currentTimeMillis()
+        val expired = seen.keys().asSequence().filter { now - seen.optLong(it) > 86_400_000L }.toList()
+        expired.forEach { seen.remove(it) }
+        seen.put(key(entry), now)
+        while (seen.length() > 1024) {
+            val oldest = seen.keys().asSequence().minByOrNull { seen.optLong(it) } ?: break
+            seen.remove(oldest)
+        }
+        prefs.edit().putString("terminal", seen.toString()).commit()
+        offered.remove(key(entry))
     }
+
+    fun release(entry: ScreenshotTreeAccess.ScreenshotEntry) { offered.remove(key(entry)) }
+
+    private fun key(entry: ScreenshotTreeAccess.ScreenshotEntry): String =
+        MessageDigest.getInstance("SHA-256").digest(
+            "${entry.uri}|${entry.lastModified}|${entry.size}".toByteArray()
+        ).joinToString("") { "%02x".format(it) }
+
+    fun destroy() { requests.close(); scope.cancel() }
 }
