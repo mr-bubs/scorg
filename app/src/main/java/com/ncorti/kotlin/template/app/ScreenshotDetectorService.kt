@@ -6,6 +6,14 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
+import android.app.KeyguardManager
+import android.os.PowerManager
+import androidx.core.app.ServiceCompat
+import android.content.pm.ServiceInfo
+import androidx.core.content.ContextCompat
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -18,18 +26,32 @@ class ScreenshotDetectorService : Service() {
     private lateinit var mediaObserver: MediaObserver
     private val handler = Handler(Looper.getMainLooper())
     private var startedAt = 0L
+    private var registered = false
+    private var screenRegistered = false
+    private var foregroundReady = false
+    private val screenEvents = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> PopupOverlayUI.clear()
+                Intent.ACTION_USER_PRESENT, Intent.ACTION_SCREEN_ON ->
+                    if (::mediaObserver.isInitialized) mediaObserver.reconcile()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         startedAt = SystemClock.elapsedRealtime()
-        isRunning = true
+        isRunning = false
 
         DiagnosticLog.add(this, "Service.onCreate")
         createNotificationChannel()
 
         // A foreground service must post its notification immediately.
         try {
-            startForeground(NOTIFICATION_ID, buildNotification())
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(),
+                if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0)
+            foregroundReady = true
             DiagnosticLog.add(this, "Foreground watcher notification posted")
         } catch (t: Throwable) {
             DiagnosticLog.add(
@@ -40,20 +62,17 @@ class ScreenshotDetectorService : Service() {
             return
         }
 
-        mediaObserver = MediaObserver(this, handler) { uri ->
-            val judgment = if (BubsModeManager.isEnabled(this)) {
-                BubsModeManager.nextJudgment(this)
+        mediaObserver = MediaObserver(this, handler, onUnavailable = { isRunning = false; stopSelf() }) { entries ->
+            if (!isRunning || !getSystemService(PowerManager::class.java).isInteractive ||
+                getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
+                entries.forEach { mediaObserver.release(it) }
             } else {
-                null
-            }
-
-            try {
-                PopupOverlayUI.show(this, uri, judgment)
-            } catch (t: Throwable) {
-                DiagnosticLog.add(
-                    this,
-                    "Popup invocation FAILED: ${t.javaClass.simpleName}: ${t.message}"
-                )
+                entries.forEach { entry ->
+                    val judgment = if (BubsModeManager.isEnabled(this)) BubsModeManager.nextJudgment(this) else null
+                    PopupOverlayUI.enqueue(applicationContext, entry.uri, judgment,
+                        terminal = { mediaObserver.terminal(entry) },
+                        release = { mediaObserver.release(entry) })
+                }
             }
         }
 
@@ -63,6 +82,7 @@ class ScreenshotDetectorService : Service() {
                 true,
                 mediaObserver
             )
+            registered = true
             DiagnosticLog.add(
                 this,
                 "Observer registered: ${MediaStore.Images.Media.EXTERNAL_CONTENT_URI} descendants=true"
@@ -70,8 +90,20 @@ class ScreenshotDetectorService : Service() {
         } catch (t: Throwable) {
             DiagnosticLog.add(
                 this,
-                "Observer registration FAILED: ${t.javaClass.simpleName}: ${t.message}"
+                "Observer registration FAILED: ${t.javaClass.simpleName}"
             )
+            stopSelf()
+            return
+        }
+        try {
+            ContextCompat.registerReceiver(this, screenEvents, IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }, ContextCompat.RECEIVER_NOT_EXPORTED)
+            screenRegistered = true
+        } catch (e: Exception) {
+            DiagnosticLog.add(this, "Screen receiver unavailable: ${e.javaClass.simpleName}")
         }
     }
 
@@ -90,6 +122,12 @@ class ScreenshotDetectorService : Service() {
             return START_NOT_STICKY
         }
 
+        if (!foregroundReady || !registered || !::mediaObserver.isInitialized) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (action != ACTION_START) WatcherRecovery.logPreviousExit(this)
         if (action == ACTION_START) {
             WatcherPreferences.setWatchingRequested(this, true)
             DiagnosticLog.add(this, "Watcher enabled by user")
@@ -102,7 +140,7 @@ class ScreenshotDetectorService : Service() {
             return START_NOT_STICKY
         }
 
-        if (requested && action != ACTION_START) {
+        if (requested) {
             val missing = WatcherRecovery.missingRequirement(this)
             if (missing != null) {
                 DiagnosticLog.add(this, "Watcher restore blocked; missing $missing")
@@ -113,6 +151,7 @@ class ScreenshotDetectorService : Service() {
 
         isRunning = true
 
+        if (action != ACTION_SCAN_NOW) mediaObserver.start(action == ACTION_START)
         if (action == ACTION_SCAN_NOW) {
             DiagnosticLog.add(this, "Manual scan command received")
             if (::mediaObserver.isInitialized) mediaObserver.scanNow()
@@ -131,6 +170,8 @@ class ScreenshotDetectorService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        PopupOverlayUI.clear()
+        if (screenRegistered) runCatching { unregisterReceiver(screenEvents) }
         val seconds = (SystemClock.elapsedRealtime() - startedAt) / 1000L
         DiagnosticLog.add(
             this,
@@ -140,7 +181,7 @@ class ScreenshotDetectorService : Service() {
 
         if (::mediaObserver.isInitialized) {
             runCatching {
-                contentResolver.unregisterContentObserver(mediaObserver)
+                if (registered) contentResolver.unregisterContentObserver(mediaObserver)
             }.onFailure {
                 DiagnosticLog.add(this, "Observer unregister FAILED: ${it.message}")
             }
