@@ -49,6 +49,11 @@ object WatcherRecovery {
 
             if (latest.timestamp <= WatcherPreferences.lastRecordedExit(context)) return
             WatcherPreferences.setLastRecordedExit(context, latest.timestamp)
+            if (latest.reason == ApplicationExitInfo.REASON_USER_REQUESTED ||
+                latest.reason == ApplicationExitInfo.REASON_USER_STOPPED) {
+                WatcherPreferences.setWatchingRequested(context, false)
+                DiagnosticLog.add(context, "Explicit system stop recorded; waiting for Start")
+            }
 
             val type = when (latest.reason) {
                 ApplicationExitInfo.REASON_CRASH -> "CRASH"
@@ -89,6 +94,7 @@ object WatcherRecovery {
             PackageManager.PERMISSION_GRANTED
 
     fun tryRestoreFromSystemEvent(context: Context, event: String) {
+        logPreviousExit(context)
         if (!WatcherPreferences.isWatchingRequested(context)) {
             DiagnosticLog.add(context, "System event $event: watcher not requested; skip")
             return
