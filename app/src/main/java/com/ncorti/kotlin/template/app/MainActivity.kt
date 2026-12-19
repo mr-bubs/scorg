@@ -873,21 +873,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(8), 0, 0)
         }
 
-        diagnosticsContainer.addView(
-            compactButton("Test popup with latest screenshot") {
-                if (!Settings.canDrawOverlays(this)) {
-                    showRestrictedOverlayHelp()
-                    return@compactButton
-                }
-
-                val entry = ScreenshotTreeAccess.findNewestScreenshot(this, false)
-                if (entry == null) toast("No screenshot found in the selected folder.")
-                else PopupOverlayUI.show(applicationContext, entry.uri)
-
-                refreshDiagnostics()
-            }
-        )
-
         diagnosticsContainer.addView(space(8))
 
         diagnosticsContainer.addView(
