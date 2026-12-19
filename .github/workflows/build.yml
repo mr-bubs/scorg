@@ -2,9 +2,13 @@ name: Build Scorg APK
 
 on:
   push:
-    branches: [ "main", "diagnostic-screenshot-detection", "v1.1-pastel-ui" ]
+    branches: [ "diagnostic-screenshot-detection" ]
   pull_request:
     branches: [ "diagnostic-screenshot-detection" ]
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   build:
@@ -31,12 +35,25 @@ jobs:
 
     - name: Restore stable Scorg debug keystore
       if: github.event_name == 'push'
-      uses: actions/cache@v4
+      uses: actions/cache/restore@v4
       with:
         path: .signing/scorg-debug.keystore
         key: scorg-debug-keystore-v2
 
-    - name: Create debug keystore if missing
+    - name: Restore durable signing key if configured
+      if: github.event_name == 'push'
+      env:
+        SCORG_KEYSTORE_BASE64: ${{ secrets.SCORG_KEYSTORE_BASE64 }}
+      shell: bash
+      run: |
+        if [ -n "$SCORG_KEYSTORE_BASE64" ]; then
+          mkdir -p .signing
+          printf '%s' "$SCORG_KEYSTORE_BASE64" | base64 -d > .signing/scorg-debug.keystore
+        fi
+        test -s .signing/scorg-debug.keystore || { echo "Stable signing key unavailable; refusing release"; exit 1; }
+
+    - name: Create ephemeral PR key
+      if: github.event_name == 'pull_request'
       shell: bash
       run: |
         mkdir -p .signing
@@ -55,8 +72,58 @@ jobs:
     - name: Grant execute permission for gradlew
       run: chmod +x gradlew
 
-    - name: Build APK (Skipping Grammar Police)
-      run: ./gradlew assembleDebug -x lint -x detekt
+    - name: Unit tests and APK build
+      run: ./gradlew :app:testDebugUnitTest :app:assembleDebug
+
+    - name: Verify baseline identity and release signature
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EVENT: ${{ github.event_name }}
+        PINNED_SCORG_SHA256: ${{ vars.SCORG_SIGNER_SHA256 }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        signer="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)"
+        aapt="$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -1)"
+        apk="$(find app/build/outputs/apk/debug -name '*.apk' | head -1)"
+        test -n "$signer" && test -n "$aapt" && test -n "$apk"
+        # SDK versions print either "Signer #1 certificate" or "V2 Signer: certificate".
+        # Require a single distinct SHA-256 fingerprint and a successful verification.
+        certificate() {
+          local report digests
+          report="$("$signer" verify --print-certs "$1")" || return 1
+          printf '%s\n' "$report" >&2
+          digests="$(printf '%s\n' "$report" | awk '/[Ss]igner.*certificate SHA-256 digest:/ { print tolower($NF) }' | sort -u)"
+          [[ "$digests" =~ ^[a-f0-9]{64}$ ]] || { echo "Could not establish a single verified signer" >&2; return 1; }
+          printf '%s\n' "$digests"
+        }
+        new_cert="$(certificate "$apk")"
+        badging="$("$aapt" dump badging "$apk")"
+        echo "$badging" | grep -E "^package: name='com.mrbubs.scorg' versionCode='[0-9]+' versionName='1.6.0'"
+        echo "$badging" | grep -F "sdkVersion:'30'"
+        echo "$badging" | grep -F "targetSdkVersion:'36'"
+        new_version="$(echo "$badging" | sed -n "s/^package:.*versionCode='\([0-9]*\)'.*/\1/p")"
+        baseline_cert="dfce1737d9ba16428b28ff086ddb79e1a3ae02ae1f83af946dd62f198861751a"
+        if [ -n "$PINNED_SCORG_SHA256" ]; then test "${PINNED_SCORG_SHA256,,}" = "$baseline_cert"; fi
+        if gh run download 38089800280 --name Scorg-App --dir "$RUNNER_TEMP/scorg-baseline"; then
+          old="$(find "$RUNNER_TEMP/scorg-baseline" -name '*.apk' | head -1)"
+          test -n "$old"
+          actual="$(certificate "$old")"
+          test -n "$actual"
+          if [ -n "$baseline_cert" ]; then test "${baseline_cert,,}" = "${actual,,}"; fi
+          baseline_cert="$actual"
+          old_version="$("$aapt" dump badging "$old" | sed -n "s/^package:.*versionCode='\([0-9]*\)'.*/\1/p")"
+          test "$new_version" -gt "$old_version"
+        else
+          test -n "$baseline_cert" || { echo "No verified baseline fingerprint; refusing release"; exit 1; }
+          test "$new_version" -gt 1
+        fi
+        echo "Baseline public SHA-256: $baseline_cert"
+        if [ "$EVENT" = push ]; then
+          test "${new_cert,,}" = "${baseline_cert,,}" || { echo "Signing certificate differs; refusing release"; exit 1; }
+          sha256sum "$apk"
+          echo "Commit: $GITHUB_SHA"
+        fi
 
     - name: Upload APK
       if: github.event_name == 'push'

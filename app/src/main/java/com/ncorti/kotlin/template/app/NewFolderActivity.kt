@@ -16,6 +16,13 @@ import android.widget.TextView
 import android.widget.Toast
 
 class NewFolderActivity : Activity() {
+    private var submitted = false
+    private var token = -1L
+
+    override fun onDestroy() {
+        if (isFinishing && !submitted && token >= 0L) PopupOverlayUI.folderResult(token, null)
+        super.onDestroy()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -23,6 +30,7 @@ class NewFolderActivity : Activity() {
         window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
 
         val screenshotUriStr = intent.getStringExtra("screenshot_uri")
+        token = intent.getLongExtra("queue_token", -1L)
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -172,43 +180,34 @@ class NewFolderActivity : Activity() {
                 )
 
                 setOnClickListener {
-                    val name = editText.text.toString().trim()
-
-                    when {
-                        name.isEmpty() -> {
-                            toast("Enter a folder name.")
-                            return@setOnClickListener
-                        }
-
-                        name.length > 40 -> {
-                            toast("Keep folder names under 40 characters.")
-                            return@setOnClickListener
-                        }
-
-                        name.contains("/") || name.contains("\\") -> {
-                            toast("Folder names can't contain / or \\.")
-                            return@setOnClickListener
-                        }
+                    if (submitted) return@setOnClickListener
+                    val name = SortingRules.folderName(editText.text.toString())
+                    if (name == null) {
+                        toast("Enter a valid folder name (up to 40 characters).")
+                        return@setOnClickListener
                     }
-
-                    val added = FolderManager.addFolder(
-                        this@NewFolderActivity,
-                        name
-                    )
-
-                    if (!added && screenshotUriStr == null) {
+                    if (token >= 0 && !PopupOverlayUI.isFolderFlowValid(token)) {
+                        toast("Screenshot prompt expired.")
+                        finish()
+                        return@setOnClickListener
+                    }
+                    val existingName = FolderManager.getFolders(this@NewFolderActivity)
+                        .firstOrNull { SortingRules.key(it) == SortingRules.key(name) }
+                    if (existingName != null && screenshotUriStr == null) {
                         toast("That folder is already in Scorg.")
                         return@setOnClickListener
                     }
-
-                    screenshotUriStr?.let { uriString ->
-                        FileMover.moveToFolder(
-                            this@NewFolderActivity,
-                            Uri.parse(uriString),
-                            name
-                        )
+                    if (existingName == null && !FolderManager.addFolder(this@NewFolderActivity, name)) {
+                        toast("Could not save folder. Check folder settings.")
+                        return@setOnClickListener
                     }
-
+                    val target = existingName ?: name
+                    submitted = true
+                    screenshotUriStr?.let { uriString ->
+                        FileMover.moveToFolder(this@NewFolderActivity, Uri.parse(uriString), target) {
+                            if (token >= 0) PopupOverlayUI.folderResult(token, it)
+                        }
+                    }
                     finish()
                 }
             }

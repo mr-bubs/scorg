@@ -1,44 +1,62 @@
 package com.ncorti.kotlin.template.app
 
 import android.content.Context
+import org.json.JSONArray
 
 object FolderManager {
     private const val PREFS = "scorg_prefs"
-    private const val KEY_FOLDERS = "folder_list"
-    private val DEFAULT_FOLDERS = listOf("Work", "Recipes", "Shopping")
+    private const val LEGACY = "folder_list"
+    private const val JSON = "folders_json_v1"
+    private val defaults = listOf("Work", "Recipes", "Shopping")
 
+    @Synchronized
     fun getFolders(context: Context): List<String> {
-        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_FOLDERS, null)
-            ?: return DEFAULT_FOLDERS
-
-        return raw.split("|")
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val json = prefs.getString(JSON, null)
+        if (json != null) {
+            return runCatching {
+                val array = JSONArray(json)
+                List(array.length()) { array.getString(it) }
+            }.getOrElse {
+                DiagnosticLog.add(context, "Folder data unreadable; preserving stored value")
+                emptyList()
+            }
+        }
+        val legacy = prefs.getString(LEGACY, null)
+        val list = legacy?.split("|")?.filter { it.isNotBlank() } ?: defaults
+        // Preserve existing spelling, order, empty lists and the original legacy data.
+        if (list.all { SortingRules.folderName(it) == it } &&
+            list.distinctBy(SortingRules::key).size == list.size) {
+            prefs.edit().putString(JSON, JSONArray(list).toString()).commit()
+        } else {
+            DiagnosticLog.add(context, "Folder migration requires review; legacy data retained")
+        }
+        return list
     }
 
+    private fun writable(context: Context): Boolean {
+        getFolders(context)
+        val json = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(JSON, null)
+        return json != null && runCatching { JSONArray(json) }.isSuccess
+    }
+
+    @Synchronized
     fun addFolder(context: Context, name: String): Boolean {
-        val clean = name.trim()
-        if (clean.isBlank()) return false
-
-        val current = getFolders(context).toMutableList()
-        if (current.any { it.equals(clean, ignoreCase = true) }) return false
-
-        current.add(clean)
-        save(context, current)
-        return true
+        val clean = SortingRules.folderName(name) ?: return false
+        if (!writable(context)) return false
+        val current = getFolders(context)
+        if (current.any { SortingRules.key(it) == SortingRules.key(clean) }) return false
+        return save(context, current + clean)
     }
 
+    @Synchronized
     fun removeFolder(context: Context, name: String) {
-        val current = getFolders(context).toMutableList()
-        current.removeAll { it.equals(name, ignoreCase = true) }
-        save(context, current)
+        if (writable(context)) save(context, getFolders(context).filterNot {
+            SortingRules.key(it) == SortingRules.key(name)
+        })
     }
 
-    private fun save(context: Context, folders: List<String>) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_FOLDERS, folders.joinToString("|"))
-            .apply()
-    }
+    private fun save(context: Context, folders: List<String>): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(JSON, JSONArray(folders).toString()).commit()
 }
