@@ -103,7 +103,8 @@ jobs:
         echo "$badging" | grep -F "sdkVersion:'30'"
         echo "$badging" | grep -F "targetSdkVersion:'36'"
         new_version="$(echo "$badging" | sed -n "s/^package:.*versionCode='\([0-9]*\)'.*/\1/p")"
-        baseline_cert="$PINNED_SCORG_SHA256"
+        baseline_cert="dfce1737d9ba16428b28ff086ddb79e1a3ae02ae1f83af946dd62f198861751a"
+        if [ -n "$PINNED_SCORG_SHA256" ]; then test "${PINNED_SCORG_SHA256,,}" = "$baseline_cert"; fi
         if gh run download 38089800280 --name Scorg-App --dir "$RUNNER_TEMP/scorg-baseline"; then
           old="$(find "$RUNNER_TEMP/scorg-baseline" -name '*.apk' | head -1)"
           test -n "$old"
