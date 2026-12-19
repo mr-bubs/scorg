@@ -87,8 +87,17 @@ jobs:
         aapt="$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -1)"
         apk="$(find app/build/outputs/apk/debug -name '*.apk' | head -1)"
         test -n "$signer" && test -n "$aapt" && test -n "$apk"
-        "$signer" verify --print-certs "$apk"
-        new_cert="$("$signer" verify --print-certs "$apk" | awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}')"
+        # SDK versions print either "Signer #1 certificate" or "V2 Signer: certificate".
+        # Require a single distinct SHA-256 fingerprint and a successful verification.
+        certificate() {
+          local report digests
+          report="$("$signer" verify --print-certs "$1")" || return 1
+          printf '%s\n' "$report" >&2
+          digests="$(printf '%s\n' "$report" | awk '/[Ss]igner.*certificate SHA-256 digest:/ { print tolower($NF) }' | sort -u)"
+          [[ "$digests" =~ ^[a-f0-9]{64}$ ]] || { echo "Could not establish a single verified signer" >&2; return 1; }
+          printf '%s\n' "$digests"
+        }
+        new_cert="$(certificate "$apk")"
         badging="$("$aapt" dump badging "$apk")"
         echo "$badging" | grep -E "^package: name='com.mrbubs.scorg' versionCode='[0-9]+' versionName='1.6.0'"
         echo "$badging" | grep -F "sdkVersion:'30'"
@@ -98,7 +107,7 @@ jobs:
         if gh run download 38089800280 --name Scorg-App --dir "$RUNNER_TEMP/scorg-baseline"; then
           old="$(find "$RUNNER_TEMP/scorg-baseline" -name '*.apk' | head -1)"
           test -n "$old"
-          actual="$("$signer" verify --print-certs "$old" | awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}')"
+          actual="$(certificate "$old")"
           test -n "$actual"
           if [ -n "$baseline_cert" ]; then test "${baseline_cert,,}" = "${actual,,}"; fi
           baseline_cert="$actual"
