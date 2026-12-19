@@ -20,6 +20,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.util.Size
+import kotlinx.coroutines.*
 
 object PopupOverlayUI {
 
@@ -29,6 +31,65 @@ object PopupOverlayUI {
 
     private val dismissHandler = Handler(Looper.getMainLooper())
     private val autoDismiss = Runnable { dismiss() }
+    private data class Pending(
+        val context: Context, val uri: Uri, val judgment: BubsModeManager.Judgment?,
+        val terminal: () -> Unit, val release: () -> Unit
+    )
+    private val queue = ArrayDeque<Pending>()
+    private var active: Pending? = null
+    private var busy = false
+    private var countText: TextView? = null
+    private var generation = 0L
+    private var folderFlow = false
+    private var thumbnailJob: Job? = null
+    private val thumbnailScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    fun enqueue(context: Context, uri: Uri, judgment: BubsModeManager.Judgment? = null,
+                terminal: () -> Unit = {}, release: () -> Unit = {}) {
+        if (active?.uri == uri || queue.any { it.uri == uri }) { release(); return }
+        if (queue.size >= 32) { release(); return }
+        queue.addLast(Pending(context.applicationContext, uri, judgment, terminal, release))
+        if (active == null) next() else updateCount()
+    }
+
+    private fun updateCount() {
+        countText?.text = if (queue.isEmpty()) "SCREENSHOT READY" else "SCREENSHOT READY · ${queue.size} MORE"
+    }
+
+    private fun next() {
+        active = queue.removeFirstOrNull()
+        active?.let { render(it.context, it.uri, it.judgment) }
+    }
+
+    private fun completed(result: FileMover.Result, token: Long) {
+        if (token != generation) return
+        busy = false
+        folderFlow = false
+        val item = active ?: return
+        if (result == FileMover.Result.MOVED || result == FileMover.Result.PARTIAL ||
+            result == FileMover.Result.REVIEW) {
+            item.terminal()
+            hideWindow()
+            active = null
+            next()
+        } else {
+            hideWindow()
+            render(item.context, item.uri, item.judgment)
+        }
+    }
+
+    fun folderResult(token: Long, result: FileMover.Result?) {
+        if (token != generation || !folderFlow) return
+        if (result != null) completed(result, token)
+        else {
+            busy = false
+            folderFlow = false
+            active?.let { render(it.context, it.uri, it.judgment) }
+        }
+    }
+
+    fun isFolderFlowValid(token: Long): Boolean = folderFlow && token == generation && active != null
+
 
     @Suppress("DEPRECATION")
     fun show(
@@ -36,7 +97,12 @@ object PopupOverlayUI {
         screenshotUri: Uri,
         judgment: BubsModeManager.Judgment? = null
     ) {
-        dismiss()
+        enqueue(context, screenshotUri, judgment)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun render(context: Context, screenshotUri: Uri, judgment: BubsModeManager.Judgment?) {
+        generation++
         currentScreenshotUri = screenshotUri
 
         val windowManager =
@@ -126,7 +192,8 @@ object PopupOverlayUI {
 
         container.addView(
             TextView(context).apply {
-                text = "SCREENSHOT READY"
+                countText = this
+                text = if (queue.isEmpty()) "SCREENSHOT READY" else "SCREENSHOT READY · ${queue.size} MORE"
                 setTextColor(TEXT)
                 textSize = 10f
                 letterSpacing = 0.10f
@@ -162,6 +229,25 @@ object PopupOverlayUI {
                 setPadding(0, dp(context, 4), 0, dp(context, 14))
             }
         )
+
+        val preview = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(context, 112), dp(context, 70)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            visibility = View.GONE
+        }
+        container.addView(preview)
+        val previewToken = generation
+        thumbnailJob = thumbnailScope.launch {
+            val bitmap = withContext(Dispatchers.IO) {
+                runCatching { context.contentResolver.loadThumbnail(screenshotUri, Size(224, 140), null) }.getOrNull()
+            }
+            if (previewToken == generation && bitmap != null && overlayView === container) {
+                preview.setImageBitmap(bitmap)
+                preview.visibility = View.VISIBLE
+            }
+        }
 
         if (folders.isEmpty()) {
             container.addView(
@@ -240,15 +326,21 @@ object PopupOverlayUI {
                     LAVENDER
                 )
                 setOnClickListener {
+                    if (busy) return@setOnClickListener
+                    busy = true
+                    folderFlow = true
+                    val token = generation
                     val intent = Intent(
                         context,
                         NewFolderActivity::class.java
                     ).apply {
                         flags = Intent.FLAG_ACTIVITY_NEW_TASK
                         putExtra("screenshot_uri", screenshotUri.toString())
+                        putExtra("queue_token", token)
                     }
-                    context.startActivity(intent)
-                    dismiss()
+                    hideWindow()
+                    try { context.startActivity(intent) }
+                    catch (_: Exception) { folderResult(token, null) }
                 }
             }
         )
@@ -342,6 +434,7 @@ object PopupOverlayUI {
                 "Scorg needs permission to display the sorting popup.",
                 Toast.LENGTH_LONG
             ).show()
+            clear()
         } catch (e: Exception) {
             DiagnosticLog.add(
                 context,
@@ -352,6 +445,7 @@ object PopupOverlayUI {
                 "Scorg couldn't show the sorting popup.",
                 Toast.LENGTH_SHORT
             ).show()
+            clear()
         }
     }
 
@@ -378,12 +472,18 @@ object PopupOverlayUI {
             )
 
             setOnClickListener {
-                FileMover.moveToFolder(
-                    context,
-                    currentScreenshotUri ?: return@setOnClickListener,
-                    folder
-                )
-                dismiss()
+                if (busy) return@setOnClickListener
+                val uri = currentScreenshotUri ?: return@setOnClickListener
+                val token = generation
+                busy = true
+                dismissHandler.removeCallbacks(autoDismiss)
+                progressBar?.animate()?.cancel()
+                val item = active
+                FileMover.moveToFolder(context, uri, folder) {
+                    if (token != generation && (it == FileMover.Result.MOVED ||
+                        it == FileMover.Result.PARTIAL || it == FileMover.Result.REVIEW)) item?.terminal?.invoke()
+                    completed(it, token)
+                }
             }
 
             addView(
@@ -440,6 +540,28 @@ object PopupOverlayUI {
     }
 
     fun dismiss() {
+        if (busy) return
+        active?.terminal?.invoke()
+        queue.forEach { it.terminal() }
+        clear()
+    }
+
+    /** Stop/screen-off: release pending work for possible recent reconciliation. */
+    fun clear() {
+        active?.release?.invoke()
+        queue.forEach { it.release() }
+        queue.clear()
+        active = null
+        busy = false
+        folderFlow = false
+        generation++
+        hideWindow()
+    }
+
+    private fun hideWindow() {
+        thumbnailJob?.cancel()
+        thumbnailJob = null
+        countText = null
         dismissHandler.removeCallbacks(autoDismiss)
 
         progressBar?.animate()?.cancel()
