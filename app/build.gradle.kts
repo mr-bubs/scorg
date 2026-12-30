@@ -28,15 +28,6 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
-    signingConfigs {
-        create("scorgDebug") {
-            storeFile = rootProject.file(".signing/scorg-debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
-        }
-    }
-
     buildFeatures {
         viewBinding = true
     }
@@ -47,11 +38,9 @@ android {
     }
 
     buildTypes {
-        getByName("debug") {
-            signingConfig = signingConfigs.getByName("scorgDebug")
-        }
-
+        // Debug uses the SDK default disposable key; release is unsigned until CI signing.
         getByName("release") {
+            signingConfig = null
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

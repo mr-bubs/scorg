@@ -14,8 +14,8 @@ SCORG is an Android utility that offers a sorting popup when a new screenshot is
 
 ## Builds and installation
 
-The canonical signed build branch is `diagnostic-screenshot-detection`. PRs build and test with an ephemeral key; never install a PR build over a stable build. Only install a canonical APK after its signing certificate has been checked against Build #59. The workflow refuses release if the key or certificate is wrong. Do not uninstall to resolve a signature error.
+The canonical signed build branch is `diagnostic-screenshot-detection`. Pull requests run tests and compile without access to either release key. Canonical pushes produce unsigned release inputs; separate GitHub environments require owner approval before signing the APK and AAB.
 
-A stable key can be provisioned by an authorized owner as the repository Actions secret `SCORG_KEYSTORE_BASE64` (the original compatible keystore, not a new one). An exact existing cache is a fallback; missing keys fail closed. Keep the verified public baseline SHA-256 in Actions variable `SCORG_SIGNER_SHA256` before the reference artifact expires. Never commit private keys.
+The original Build #59 debug signing key was lost and is no longer the release identity. The new APK identity is permanent and distinct from the Play upload certificate. **Before uninstalling an old installation, verify the new signed APK has been delivered and record the folder grant, categories and watching settings.** Android will not normally update directly from the old signing identity. Reinstall once, then select the screenshot folder and grant permissions again. The shared screenshot files themselves are not meant to be removed by uninstalling SCORG.
 
-See [v1.6 test and release checklist](docs/v1.6-validation.md). Device validation is separate from CI.
+See [production signing and recovery](docs/production-signing.md) and [v1.6 test and release checklist](docs/v1.6-validation.md). Device validation and Play policy review are separate from CI.
