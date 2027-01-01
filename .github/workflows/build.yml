@@ -41,10 +41,17 @@ jobs:
       - name: Exercise bundle signature verifier with disposable fixtures
         run: bash scripts/test-bundle-verifier.sh
 
-      - name: Unit tests and unsigned release builds
+      - name: Unit tests and debug build
         run: |
           chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:bundleRelease
+          ./gradlew --no-daemon --no-parallel --max-workers=2 :app:testDebugUnitTest :app:assembleDebug
+
+      # The previous combined debug/release invocation crashed in AAPT2 while
+      # compiling a branding PNG. Use a fresh Gradle process and one worker
+      # for release resources, without changing or bypassing any resource.
+      - name: Build unsigned release APK and AAB
+        run: |
+          ./gradlew --no-daemon --no-parallel --max-workers=1 :app:assembleRelease :app:bundleRelease
 
       - name: Validate unsigned release inputs
         shell: bash
