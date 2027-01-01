@@ -75,6 +75,39 @@ object ScreenshotTreeAccess {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_LAST_PROCESSED_URI, null)
 
+    /** Read direct children only. Null means access/query failure, not an empty folder. */
+    fun scanExistingFolders(context: Context, expectedTree: Uri): List<String>? {
+        return try {
+            if (getTreeUri(context) != expectedTree || !hasTreeAccess(context)) return null
+            val children = DocumentsContract.buildChildDocumentsUriUsingTree(
+                expectedTree, DocumentsContract.getTreeDocumentId(expectedTree)
+            )
+            val rows = context.contentResolver.query(
+                children,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                ),
+                null, null, null
+            )?.use { cursor ->
+                val items = mutableListOf<SortingRules.FolderChild>()
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(0) ?: continue
+                    items.add(SortingRules.FolderChild(
+                        name,
+                        cursor.getString(1) == DocumentsContract.Document.MIME_TYPE_DIR
+                    ))
+                }
+                items
+            } ?: return null
+            if (getTreeUri(context) != expectedTree) return null
+            SortingRules.existingFolderCandidates(rows, emptyList())
+        } catch (e: Exception) {
+            DiagnosticLog.add(context, "Existing folder discovery failed: ${e.javaClass.simpleName}")
+            null
+        }
+    }
+
     /** Null means provider failure, not an empty directory. */
     fun scanImages(context: Context): List<ScreenshotEntry>? {
         val tree = getTreeUri(context) ?: return null

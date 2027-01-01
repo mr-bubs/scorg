@@ -1,6 +1,7 @@
 package com.ncorti.kotlin.template.app
 
 import android.content.Context
+import android.net.Uri
 import org.json.JSONArray
 
 object FolderManager {
@@ -47,6 +48,24 @@ object FolderManager {
         val current = getFolders(context)
         if (current.any { SortingRules.key(it) == SortingRules.key(clean) }) return false
         return save(context, current + clean)
+    }
+
+    /**
+     * Import already-discovered names, not physical files. The caller must recheck the
+     * directory immediately before this call. Save once; never overwrite unreadable data.
+     */
+    @Synchronized
+    fun importExistingFolders(context: Context, expectedTree: Uri, selected: List<String>): Int? {
+        if (ScreenshotTreeAccess.getTreeUri(context) != expectedTree || !writable(context)) return null
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val current = runCatching {
+            val array = JSONArray(prefs.getString(JSON, null) ?: error("Missing folder data"))
+            List(array.length()) { array.get(it) as String }
+        }.getOrNull() ?: return null
+        val updated = SortingRules.appendExistingFolders(current, selected)
+        if (updated == current) return 0
+        if (ScreenshotTreeAccess.getTreeUri(context) != expectedTree) return null
+        return if (save(context, updated)) updated.size - current.size else null
     }
 
     @Synchronized

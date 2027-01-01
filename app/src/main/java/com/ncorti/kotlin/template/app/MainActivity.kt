@@ -28,6 +28,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
 
@@ -53,6 +59,9 @@ class MainActivity : AppCompatActivity() {
 
     private var continueStartAfterFolderPicker = false
     private var lastWatcherRestoreAttemptAt = 0L
+    private val folderDiscoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var folderDiscoveryBusy = false
+    private lateinit var importExistingButton: TextView
 
     private val overlayLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -150,6 +159,11 @@ class MainActivity : AppCompatActivity() {
             refreshUi()
             if (diagnosticsContainer.visibility == View.VISIBLE) refreshDiagnostics()
         }
+    }
+
+    override fun onDestroy() {
+        folderDiscoveryScope.cancel()
+        super.onDestroy()
     }
 
     private fun buildScreen(): View {
@@ -835,6 +849,9 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         )
+        wrap.addView(space(10))
+        importExistingButton = compactButton("Use existing folders") { discoverExistingFolders() }
+        wrap.addView(importExistingButton)
         return wrap
     }
 
@@ -1178,6 +1195,89 @@ class MainActivity : AppCompatActivity() {
                     ).apply { marginEnd = dp(6) }
                 }
             )
+        }
+    }
+
+    private fun setFolderDiscoveryBusy(busy: Boolean) {
+        folderDiscoveryBusy = busy
+        importExistingButton.isEnabled = !busy
+        importExistingButton.text = if (busy) "Checking folders…" else "Use existing folders"
+    }
+
+    private fun discoverExistingFolders() {
+        if (folderDiscoveryBusy) return
+        val tree = ScreenshotTreeAccess.getTreeUri(this)
+        if (tree == null) {
+            toast("Connect your Screenshots folder first.")
+            return
+        }
+        val app = applicationContext
+        setFolderDiscoveryBusy(true)
+        folderDiscoveryScope.launch {
+            try {
+                val available = withContext(Dispatchers.IO) {
+                    val discovered = ScreenshotTreeAccess.scanExistingFolders(app, tree)
+                        ?: return@withContext null
+                    val registered = FolderManager.getFolders(app).map(SortingRules::key).toSet()
+                    discovered.filter { SortingRules.key(it) !in registered }
+                }
+                if (isFinishing || isDestroyed) return@launch
+                if (available == null || ScreenshotTreeAccess.getTreeUri(app) != tree) {
+                    toast("Could not read existing folders. Reconnect the Screenshots folder.")
+                    return@launch
+                }
+                if (available.isEmpty()) {
+                    toast("No additional compatible folders found.")
+                    return@launch
+                }
+                showExistingFolderChoices(tree, available)
+            } finally {
+                if (!isDestroyed) setFolderDiscoveryBusy(false)
+            }
+        }
+    }
+
+    private fun showExistingFolderChoices(tree: Uri, names: List<String>) {
+        val checked = BooleanArray(names.size) { true }
+        AlertDialog.Builder(this)
+            .setTitle("Use existing folders")
+            .setMultiChoiceItems(names.toTypedArray(), checked) { _, index, selected ->
+                checked[index] = selected
+            }
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Add selected") { _, _ ->
+                val chosen = names.filterIndexed { index, _ -> checked[index] }
+                if (chosen.isNotEmpty()) importExistingFolders(tree, chosen)
+            }
+            .show()
+    }
+
+    private fun importExistingFolders(tree: Uri, chosen: List<String>) {
+        if (folderDiscoveryBusy) return
+        val app = applicationContext
+        setFolderDiscoveryBusy(true)
+        folderDiscoveryScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val current = ScreenshotTreeAccess.scanExistingFolders(app, tree)
+                        ?: return@withContext null
+                    // If a chosen folder disappeared or became ambiguous, ask the user
+                    // to rescan rather than registering a destination that no longer exists.
+                    if (!current.containsAll(chosen)) return@withContext null
+                    FolderManager.importExistingFolders(app, tree, chosen)
+                }
+                if (isFinishing || isDestroyed) return@launch
+                if (result == null) {
+                    toast("Folders could not be added. Check access and try again.")
+                } else {
+                    refreshCategories()
+                    val label = if (result == 1) "folder" else "folders"
+                    toast(if (result == 0) "Already in your sorting menu."
+                        else "Added $result existing $label.")
+                }
+            } finally {
+                if (!isDestroyed) setFolderDiscoveryBusy(false)
+            }
         }
     }
 

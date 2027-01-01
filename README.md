@@ -5,6 +5,7 @@ SCORG is an Android utility that offers a sorting popup when a new screenshot is
 ## v1.6 development
 
 - Android 11+ (target Android 16).
+- Under Sorting folders, tap **Use existing folders** to select existing direct subfolders. Importing only updates the sorting menu; it does not create, rename, delete or move existing files. Hidden, invalid or case-ambiguous names are excluded.
 - Choose the actual Screenshots folder once in Android's document picker. SCORG uses that folder grant for file operations, not a hardcoded path.
 - Allow display over other apps, media detection access, and notifications. Start watching. Full media access provides more reliable change signals than selected-photo access; the watcher also reconciles the granted folder while the phone is interactive.
 - Consecutive screenshots queue oldest first; each has a 15-second prompt. Dismiss or let the popup expire to leave the screenshots untouched.

@@ -11,6 +11,25 @@ object SortingRules {
 
     fun key(name: String): String = name.lowercase(Locale.ROOT)
 
+    data class FolderChild(val name: String, val isDirectory: Boolean)
+
+    /** Only direct, unambiguous folder names that FileMover can safely resolve. */
+    fun existingFolderCandidates(children: List<FolderChild>, registered: List<String>): List<String> {
+        val registeredKeys = registered.map(::key).toSet()
+        return children.groupBy { key(it.name) }.values.mapNotNull { matches ->
+            val child = matches.singleOrNull() ?: return@mapNotNull null
+            child.name.takeIf {
+                child.isDirectory && folderName(it) == it && key(it) !in registeredKeys
+            }
+        }.sortedWith(compareBy<String> { key(it) }.thenBy { it })
+    }
+
+    /** Preserve the existing menu order and spelling; append distinct valid names. */
+    fun appendExistingFolders(current: List<String>, selected: List<String>): List<String> {
+        val keys = current.map(::key).toMutableSet()
+        return current + selected.filter { folderName(it) == it && keys.add(key(it)) }
+    }
+
     fun numbered(name: String, number: Int): String {
         val dot = name.lastIndexOf('.')
         return if (dot > 0) "${name.substring(0, dot)} ($number)${name.substring(dot)}"
