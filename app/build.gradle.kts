@@ -41,6 +41,9 @@ android {
         // Debug uses the SDK default disposable key; release is unsigned until CI signing.
         getByName("release") {
             signingConfig = null
+            // AAPT2 crashes on the existing RGBA header when release PNG crunching is enabled.
+            // Preserve the original PNGs, matching the successful debug resource compilation.
+            isCrunchPngs = false
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
