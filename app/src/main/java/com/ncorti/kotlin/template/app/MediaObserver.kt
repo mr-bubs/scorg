@@ -6,6 +6,7 @@ import android.database.ContentObserver
 import android.net.Uri
 import android.os.Handler
 import android.os.PowerManager
+import android.os.SystemClock
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import org.json.JSONObject
@@ -26,21 +27,31 @@ class MediaObserver(
     private val manual = java.util.concurrent.atomic.AtomicBoolean(false)
     private val prefs = context.getSharedPreferences("scorg_detection_v16", Context.MODE_PRIVATE)
     private val offered = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-    private var priorCandidates = emptySet<String>()
+    private val stability = CandidateStability()
     private var tree: String? = null
     private var baseline = 0L
 
     init {
         scope.launch {
+            // Requests interrupt backoff, so a new screenshot never waits behind a
+            // previous event's retry timer. One worker still owns every scan.
+            val retryDelays = longArrayOf(120, 400, 1_000)
             for (ignored in requests) {
-                try {
-                    delay(150)
-                    scan(manual.getAndSet(false))
-                    delay(650)
-                    scan(false)
-                } catch (e: CancellationException) { throw e }
-                catch (e: Exception) {
-                    DiagnosticLog.add(context, "Observer scan failed: ${e.javaClass.simpleName}")
+                var retry = 0
+                while (isActive) {
+                    try {
+                        scan(manual.getAndSet(false))
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) {
+                        DiagnosticLog.add(context, "Observer scan failed: ${e.javaClass.simpleName}")
+                    }
+                    if (retry >= retryDelays.size) break
+                    // Coalesce noisy provider notifications, but cap the delay.
+                    delay(75)
+                    val newSignal = withTimeoutOrNull(retryDelays[retry] - 75) {
+                        requests.receive()
+                    } != null
+                    retry = if (newSignal) 0 else retry + 1
                 }
             }
         }
@@ -86,7 +97,7 @@ class MediaObserver(
         if (tree != currentTree) {
             tree = currentTree
             offered.clear()
-            priorCandidates = emptySet()
+            stability.clear()
             val previousTree = prefs.getString("tree", null)
             val now = System.currentTimeMillis()
             baseline = if (previousTree == currentTree) prefs.getLong("baseline", now)
@@ -96,28 +107,32 @@ class MediaObserver(
                     .remove("terminal").commit()
             }
         }
+        val scanStart = SystemClock.elapsedRealtime()
         val entries = ScreenshotTreeAccess.scanImages(context) ?: return
-        DiagnosticLog.add(context, "Scan successful; image count=${entries.size}")
         val now = System.currentTimeMillis()
         val cutoff = maxOf(baseline, prefs.getLong("session_start", 0L), now - 120_000L)
         val seen = readTerminal()
-        val candidates = if (isManual) entries.takeLast(1) else entries.filter {
+        // Hash only recent candidates, once per scan, while retaining v1.6
+        // terminal-key compatibility across upgrades.
+        val lastProcessed = ScreenshotTreeAccess.getLastProcessedUri(context)
+        val eligible = if (isManual) entries.takeLast(1) else entries.filter {
             it.lastModified >= cutoff && it.lastModified <= now + 5_000L &&
-                !seen.has(key(it)) && !offered.contains(key(it)) &&
-                it.uri.toString() != ScreenshotTreeAccess.getLastProcessedUri(context)
+                it.uri.toString() != lastProcessed
         }
-        val stable = priorCandidates
-        priorCandidates = candidates.map(::key).toSet()
-        val ready = candidates.filter { entry ->
-            if (!isManual && key(entry) !in stable) return@filter false
-            runCatching {
-                // Ensure bytes really exist; unknown sizes are tolerated only if readable.
+        val candidates = eligible.map { it to key(it) }.filter { (_, id) ->
+            isManual || !seen.has(id) && !offered.contains(id)
+        }
+        val observedAt = SystemClock.elapsedRealtime()
+        val stable = stability.observe(candidates.map { it.second }.toSet(), observedAt)
+        val ready = candidates.asSequence().filter { (entry, id) ->
+            (isManual || id in stable) && runCatching {
                 context.contentResolver.openInputStream(entry.uri)?.use { it.read() >= 0 } == true
             }.getOrDefault(false)
-        }.take(32)
-        val added = ready.filter { offered.add(key(it)) }
+        }.take(32).toList()
+        val added = ready.filter { offered.add(it.second) }.map { it.first }
+        if (isManual && added.isEmpty()) DiagnosticLog.add(context, "Manual scan found no readable screenshot")
         if (added.isNotEmpty()) {
-            DiagnosticLog.add(context, "Scan enqueued ${added.size} screenshot(s)")
+            DiagnosticLog.add(context, "Scan enqueued ${added.size} screenshot(s); scanMs=${SystemClock.elapsedRealtime() - scanStart}; newestAgeMs=${now - added.last().lastModified}")
             scope.launch(Dispatchers.Main) { onScreenshots(added) }
         }
     }

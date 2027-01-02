@@ -8,8 +8,8 @@ SCORG is an Android utility that offers a sorting popup when a new screenshot is
 - Under Sorting folders, tap **Use existing folders** to select existing direct subfolders. Importing only updates the sorting menu; it does not create, rename, delete or move existing files. Hidden, invalid or case-ambiguous names are excluded.
 - Choose the actual Screenshots folder once in Android's document picker. SCORG uses that folder grant for file operations, not a hardcoded path.
 - Allow display over other apps, media detection access, and notifications. Start watching. Full media access provides more reliable change signals than selected-photo access; the watcher also reconciles the granted folder while the phone is interactive.
-- Consecutive screenshots queue oldest first; each has a 15-second prompt. Dismiss or let the popup expire to leave the screenshots untouched.
-- Moves use a fresh destination and verify copied bytes before deleting the original. A partial/interrupted move may leave both files; review the source and destination in your file manager. SCORG does not blindly repeat an interrupted move.
+- Detection confirms unchanged, readable screenshot candidates with a short interval; retries yield to new signals. Consecutive screenshots queue oldest first; each has a 15-second prompt. Dismiss or let the popup expire to leave the screenshots untouched.
+- Eligible moves within the local primary-storage Screenshots tree use Android’s native move with collision and post-move checks. Other moves use a fresh destination and verify copied bytes before deleting the original. A partial/interrupted move may leave both files; review the source and destination in your file manager. SCORG does not blindly repeat an interrupted move.
 - Folder categories migrate from the legacy list to JSON. Existing physical directories are not renamed or deleted.
 - The silent notification indicates watching; Android may allow it to be swiped away. Clearing recents is not Stop watching. Use Stop watching or Android's Active apps controls to stop. The watcher attempts permitted opt-in restoration after reboot/update; OEM battery settings may still interrupt it.
 

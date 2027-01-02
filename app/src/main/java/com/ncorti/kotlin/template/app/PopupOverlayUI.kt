@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -53,7 +54,7 @@ object PopupOverlayUI {
     }
 
     private fun updateCount() {
-        countText?.text = if (queue.isEmpty()) "SCREENSHOT READY" else "SCREENSHOT READY · ${queue.size} MORE"
+        countText?.text = if (busy) "SORTING…" else if (queue.isEmpty()) "SCREENSHOT READY" else "SCREENSHOT READY · ${queue.size} MORE"
     }
 
     private fun next() {
@@ -102,6 +103,7 @@ object PopupOverlayUI {
 
     @Suppress("DEPRECATION")
     private fun render(context: Context, screenshotUri: Uri, judgment: BubsModeManager.Judgment?) {
+        val renderStart = SystemClock.elapsedRealtime()
         generation++
         currentScreenshotUri = screenshotUri
 
@@ -416,6 +418,7 @@ object PopupOverlayUI {
         try {
             windowManager.addView(container, params)
             overlayView = container
+            DiagnosticLog.add(context, "Popup shown; renderMs=${SystemClock.elapsedRealtime() - renderStart}")
 
             bar.animate().cancel()
             bar.scaleX = 1f
@@ -476,6 +479,9 @@ object PopupOverlayUI {
                 val uri = currentScreenshotUri ?: return@setOnClickListener
                 val token = generation
                 busy = true
+                updateCount()
+                alpha = 0.65f
+                thumbnailJob?.cancel()
                 dismissHandler.removeCallbacks(autoDismiss)
                 progressBar?.animate()?.cancel()
                 val item = active
