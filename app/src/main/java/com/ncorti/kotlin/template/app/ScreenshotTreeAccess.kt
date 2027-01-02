@@ -108,6 +108,27 @@ object ScreenshotTreeAccess {
         }
     }
 
+    /** Direct SAF metadata lookup: no scan of sibling documents. */
+    fun readImage(context: Context, uri: Uri): ScreenshotEntry? {
+        return try {
+            val columns = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE
+            )
+            context.contentResolver.query(uri, columns, null, null, null)?.use { c ->
+                if (!c.moveToFirst() || c.getString(0) != DocumentsContract.getDocumentId(uri)) return null
+                val name = c.getString(1) ?: return null
+                if (!SortingRules.isImage(name, c.getString(3).orEmpty())) return null
+                val size = if (c.isNull(4)) -1L else c.getLong(4)
+                if (size == 0L) return null
+                ScreenshotEntry(uri, name, if (c.isNull(2)) 0L else c.getLong(2), size)
+            }
+        } catch (_: Exception) { null }
+    }
+
     /** Null means provider failure, not an empty directory. */
     fun scanImages(context: Context): List<ScreenshotEntry>? {
         val tree = getTreeUri(context) ?: return null

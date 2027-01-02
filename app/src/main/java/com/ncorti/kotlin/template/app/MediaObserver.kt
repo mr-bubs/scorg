@@ -25,6 +25,10 @@ class MediaObserver(
         })
     private val requests = Channel<Unit>(Channel.CONFLATED)
     private val manual = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val fullReconciliation = java.util.concurrent.atomic.AtomicBoolean(false)
+    // Only accessed on the scan worker. Candidates missed by the media index
+    // can be confirmed directly after periodic SAF discovery.
+    private var fallbackCandidates = emptyList<ScreenshotTreeAccess.ScreenshotEntry>()
     private val prefs = context.getSharedPreferences("scorg_detection_v16", Context.MODE_PRIVATE)
     private val offered = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val stability = CandidateStability()
@@ -40,7 +44,7 @@ class MediaObserver(
                 var retry = 0
                 while (isActive) {
                     try {
-                        scan(manual.getAndSet(false))
+                        scan(manual.getAndSet(false), fullReconciliation.getAndSet(false))
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) {
                         DiagnosticLog.add(context, "Observer scan failed: ${e.javaClass.simpleName}")
@@ -58,6 +62,7 @@ class MediaObserver(
         scope.launch {
             while (isActive) {
                 delay(30_000)
+                fullReconciliation.set(true)
                 requests.trySend(Unit)
             }
         }
@@ -84,7 +89,7 @@ class MediaObserver(
         context.getSystemService(PowerManager::class.java).isInteractive &&
             !context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
 
-    private fun scan(isManual: Boolean) {
+    private fun scan(isManual: Boolean, reconcileFull: Boolean) {
         if (!WatcherPreferences.isWatchingRequested(context)) return
         val missing = WatcherRecovery.missingRequirement(context)
         if (missing != null) {
@@ -98,6 +103,7 @@ class MediaObserver(
             tree = currentTree
             offered.clear()
             stability.clear()
+            fallbackCandidates = emptyList()
             val previousTree = prefs.getString("tree", null)
             val now = System.currentTimeMillis()
             baseline = if (previousTree == currentTree) prefs.getLong("baseline", now)
@@ -108,9 +114,24 @@ class MediaObserver(
             }
         }
         val scanStart = SystemClock.elapsedRealtime()
-        val entries = ScreenshotTreeAccess.scanImages(context) ?: return
         val now = System.currentTimeMillis()
         val cutoff = maxOf(baseline, prefs.getLong("session_start", 0L), now - 120_000L)
+        val selectedTree = Uri.parse(currentTree)
+        val indexed = if (isManual || reconcileFull) null
+            else IndexedScreenshotLookup.recent(context, selectedTree, cutoff)
+        val fullScan = indexed == null
+        val entries = if (fullScan) ScreenshotTreeAccess.scanImages(context) ?: return
+        else {
+            // A periodic full scan may find screenshots not yet visible in the index;
+            // re-query those exact documents instead of walking 2,000+ siblings again.
+            val indexedEntries = indexed.orEmpty()
+            val indexedUris = indexedEntries.map { it.uri }.toSet()
+            (indexedEntries + fallbackCandidates.filter { it.uri !in indexedUris }
+                .mapNotNull { ScreenshotTreeAccess.readImage(context, it.uri) })
+                .distinctBy { it.uri }
+                .sortedWith(compareBy<ScreenshotTreeAccess.ScreenshotEntry> { it.lastModified }.thenBy { it.uri.toString() })
+        }
+        if (ScreenshotTreeAccess.getTreeUri(context)?.toString() != currentTree) return
         val seen = readTerminal()
         // Hash only recent candidates, once per scan, while retaining v1.6
         // terminal-key compatibility across upgrades.
@@ -130,9 +151,14 @@ class MediaObserver(
             }.getOrDefault(false)
         }.take(32).toList()
         val added = ready.filter { offered.add(it.second) }.map { it.first }
+        // Keep only unresolved recent candidates from the SAF path for direct rechecks.
+        // Indexed results need no cache; the bounded retry query rediscovers them.
+        val unresolved = candidates.filter { (_, id) -> !offered.contains(id) }.map { it.first }
+        fallbackCandidates = if (fullScan) unresolved.takeLast(64)
+            else unresolved.filter { next -> fallbackCandidates.any { it.uri == next.uri } }.takeLast(64)
         if (isManual && added.isEmpty()) DiagnosticLog.add(context, "Manual scan found no readable screenshot")
         if (added.isNotEmpty()) {
-            DiagnosticLog.add(context, "Scan enqueued ${added.size} screenshot(s); scanMs=${SystemClock.elapsedRealtime() - scanStart}; newestAgeMs=${now - added.last().lastModified}")
+            DiagnosticLog.add(context, "Scan enqueued ${added.size} screenshot(s); path=${if (fullScan) "full" else "indexed"}; scanMs=${SystemClock.elapsedRealtime() - scanStart}; newestAgeMs=${System.currentTimeMillis() - added.last().lastModified}")
             scope.launch(Dispatchers.Main) { onScreenshots(added) }
         }
     }

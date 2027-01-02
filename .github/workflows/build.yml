@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [diagnostic-screenshot-detection]
   workflow_dispatch:
+    inputs:
+      build_play_bundle:
+        description: "Also build and sign a Google Play upload bundle (owner approval)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -39,6 +44,7 @@ jobs:
           distribution: temurin
 
       - name: Exercise bundle signature verifier with disposable fixtures
+        if: github.event_name == 'workflow_dispatch' && inputs.build_play_bundle
         run: bash scripts/test-bundle-verifier.sh
 
       - name: Unit tests and debug build
@@ -49,18 +55,25 @@ jobs:
       # The previous combined debug/release invocation crashed in AAPT2 while
       # compiling a branding PNG. Use a fresh Gradle process and one worker
       # for release resources, without changing or bypassing any resource.
-      - name: Build unsigned release APK and AAB
+      - name: Build unsigned release APK
         run: |
-          ./gradlew --no-daemon --no-parallel --max-workers=1 :app:assembleRelease :app:bundleRelease
+          ./gradlew --no-daemon --no-parallel --max-workers=1 :app:assembleRelease
+
+      - name: Build unsigned Play bundle (explicit request only)
+        if: github.event_name == 'workflow_dispatch' && inputs.build_play_bundle
+        run: |
+          ./gradlew --no-daemon --no-parallel --max-workers=1 :app:bundleRelease
 
       - name: Validate unsigned release inputs
         shell: bash
+        env:
+          BUILD_PLAY_BUNDLE: ${{ github.event_name == 'workflow_dispatch' && inputs.build_play_bundle }}
         run: |
           set -euo pipefail
           aapt="$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -1)"
           apk=app/build/outputs/apk/release/app-release-unsigned.apk
           aab=app/build/outputs/bundle/release/app-release.aab
-          test -s "$apk" && test -s "$aab"
+          test -s "$apk"
           badging="$("$aapt" dump badging "$apk")"
           printf '%s\n' "$badging" | grep -E "^package: name='com.mrbubs.scorg' versionCode='[0-9]+'"
           version="$(printf '%s\n' "$badging" | sed -n "s/^package:.*versionCode='\([0-9]*\)'.*/\1/p")"
@@ -71,11 +84,16 @@ jobs:
             echo "Release APK must not be debuggable" >&2
             exit 1
           fi
-          unzip -tq "$aab"
           mkdir -p unsigned
           cp "$apk" unsigned/scorg-unsigned.apk
-          cp "$aab" unsigned/scorg-unsigned.aab
-          (cd unsigned && sha256sum *.apk *.aab > SHA256SUMS)
+          if [[ "$BUILD_PLAY_BUNDLE" == "true" ]]; then
+            test -s "$aab"
+            unzip -tq "$aab"
+            cp "$aab" unsigned/scorg-unsigned.aab
+            (cd unsigned && sha256sum scorg-unsigned.apk scorg-unsigned.aab > SHA256SUMS)
+          else
+            (cd unsigned && sha256sum scorg-unsigned.apk > SHA256SUMS)
+          fi
 
       - name: Retain unsigned inputs for isolated signing
         if: github.ref == 'refs/heads/diagnostic-screenshot-detection' && github.event_name != 'pull_request'
@@ -141,7 +159,7 @@ jobs:
 
   sign-play-bundle:
     needs: build
-    if: github.ref == 'refs/heads/diagnostic-screenshot-detection' && github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/diagnostic-screenshot-detection' && github.event_name == 'workflow_dispatch' && inputs.build_play_bundle
     runs-on: ubuntu-latest
     environment: scorg-play-upload-signing
     steps:
